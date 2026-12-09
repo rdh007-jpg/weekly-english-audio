@@ -1,0 +1,31 @@
+name: Weekly English Audio Lesson
+
+on:
+  schedule:
+    # 매주 월요일, 목요일 07:00 KST (UTC 22:00 전날)
+    - cron: "0 22 * * 0,3"
+  workflow_dispatch:
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ffmpeg and Python packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install google-genai edge-tts pydub
+      - name: Generate script, vocabulary, and audio
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python generate_free_lesson.py
+      - name: Upload lesson artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: english-lesson-${{ github.run_number }}
+          path: |
+            lesson.mp3
+            study_guide.md
