@@ -2,44 +2,37 @@ import asyncio
 import json
 import os
 import random
+import tempfile
 import time
+from pathlib import Path
+
 import edge_tts
 from google import genai
 from google.genai import errors, types
 from pydub import AudioSegment
 
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+VOICE_QUESTION = "en-US-JennyNeural"
+VOICE_ANSWER = "en-US-GuyNeural"
+PAUSE_THINKING_MS = 7000
+PAUSE_BETWEEN_MS = 1000
 
-VOICE_SPEAKER_1 = "en-US-GuyNeural"
-VOICE_SPEAKER_2 = "en-US-JennyNeural"
-
-# 매 실행마다 다른 상황을 조합하기 위한 시나리오 풀
-SCENARIOS = [
-    "negotiating a revised delivery timeline with an external vendor",
-    "onboarding a newly joined team member onto an ongoing project",
-    "debriefing after a client meeting that went differently than expected",
-    "resolving overlapping priorities between two departments before a launch",
-    "catching up at an airport lounge before separate flights",
-    "planning a weekend trip and splitting tasks fairly",
-    "giving constructive feedback on a draft presentation or proposal",
-    "troubleshooting an unexpected delay right before a deadline",
+# 매 실행마다 다른 OPIc 출제 주제와 배경을 조합하기 위한 풀
+TOPICS = [
+    "going to the movies and recent film experiences",
+    "domestic or international trips and memorable travel moments",
+    "home life, daily routines, and relaxing at home",
+    "restaurants, dining out, and trying new places to eat",
+    "parks, outdoor walks, or weekend leisure activities",
+    "shopping for clothes, gear, or everyday items",
+    "a past memorable experience that changed your perspective",
+    "a sudden change of plans or unexpected problem and how you handled it",
 ]
 
-SETTINGS = [
-    "a casual coffee shop near the office",
-    "a quiet meeting room between back-to-back calls",
-    "an airport terminal lounge",
-    "a video call or phone catch-up at the end of a busy workday",
-    "a restaurant booth after work",
-]
-
-NAME_PAIRS = [
-    ("Kevin", "Hannah"),
-    ("Brian", "Rachel"),
-    ("Jason", "Lauren"),
-    ("Eric", "Claire"),
-    ("Ryan", "Megan"),
-    ("Nathan", "Chloe"),
+QUESTION_TYPES = [
+    "General description & habits (what you usually do and why)",
+    "Past experience / memorable episode (specific story with details)",
+    "Comparison or change over time (past vs. now, or two options)",
+    "Unexpected situation / problem-solving (what went wrong and how you adapted)",
 ]
 
 MODELS_TO_TRY = [
@@ -47,109 +40,147 @@ MODELS_TO_TRY = [
 ]
 
 
+def get_client() -> genai.Client:
+  api_key = os.environ.get("GEMINI_API_KEY")
+  if not api_key:
+    raise RuntimeError("GEMINI_API_KEY 환경 변수가 설정되어 있지 않습니다.")
+  return genai.Client(api_key=api_key)
+
+
 def build_prompt() -> str:
-    scenario = random.choice(SCENARIOS)
-    setting = random.choice(SETTINGS)
-    name_1, name_2 = random.choice(NAME_PAIRS)
-    seed_id = random.randint(1000, 9999)
+  topic = random.choice(TOPICS)
+  q_type = random.choice(QUESTION_TYPES)
+  seed_id = random.randint(1000, 9999)
 
-    return f"""
+  return f"""
 Session ID: {seed_id}
-Create a realistic ~2-minute English conversation (about 260-300 words total)
-between two speakers in the following situation:
-- Situation: {scenario}
-- Setting: {setting}
-- Speaker 1 ({name_1}): American male, late 30s, friendly, pragmatic, natural conversational English.
-- Speaker 2 ({name_2}): American female, early 30s, warm, sharp, natural conversational English.
+Create ONE realistic OPIc AL-level question and a high-scoring model answer
+for a spoken response (~1.5 to 2 minutes when spoken naturally, about 220-280 words).
+- Topic area: {topic}
+- Question angle / task type: {q_type}
 
-Variety & Naturalness Rules:
-- Do NOT make this a "first time meeting in person after Zoom/online work" story.
-- Do NOT use the names David or Maya, and avoid overused phrases like "surreal", "eight months", or "pull off".
-- Include natural turn-taking, brief reactions, and practical details specific to the chosen situation.
+OPIc AL Response Guidelines:
+- Make the question sound like a natural OPIc interviewer prompt (2-3 connected sub-questions typical of AL).
+- Make the answer sound like authentic spoken American English (NOT written essay style): use natural fillers/discourse markers ("well", "you know", "honestly", "at first", "looking back"), clear storytelling arc, specific details, and smooth transitions.
+- Avoid overused phrases like "surreal", "eight months", or "pull off".
 
 Return ONLY valid JSON with this exact structure:
 {{
   "topic": "...",
-  "turns": [
-    {{"speaker": "Speaker 1", "text": "..."}},
-    {{"speaker": "Speaker 2", "text": "..."}}
-  ],
-  "korean_translation": "...",
-  "vocabulary": [
+  "question": "...",
+  "question_ko": "...",
+  "answer": "...",
+  "answer_ko": "...",
+  "key_expressions": [
     {{"expression": "...", "meaning_ko": "...", "example_en": "..."}}
   ]
 }}
 """
 
 
-def generate_script_with_retry(prompt: str, max_retries_per_model: int = 3) -> dict:
-    last_err = None
-    for model_name in MODELS_TO_TRY:
-        for attempt in range(1, max_retries_per_model + 1):
-            try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=1.0,
-                    ),
-                )
-                return json.loads(resp.text)
-            except errors.APIError as e:
-                last_err = e
-                if e.code in (429, 500, 502, 503, 504) and attempt < max_retries_per_model:
-                    wait_sec = 5 * attempt
-                    print(
-                        f"[{model_name}] {e.code} error. "
-                        f"Retrying in {wait_sec}s ({attempt}/{max_retries_per_model})..."
-                    )
-                    time.sleep(wait_sec)
-                    continue
-                break
-    raise RuntimeError(f"Failed to generate script: {last_err}")
-
-
-async def build_audio(turns: list[dict], out_path: str = "lesson.mp3") -> None:
-    combined = AudioSegment.empty()
-    pause = AudioSegment.silent(duration=350)
-
-    for idx, turn in enumerate(turns):
-        voice = VOICE_SPEAKER_1 if turn.get("speaker") == "Speaker 1" else VOICE_SPEAKER_2
-        part_file = f"part_{idx}.mp3"
-        communicate = edge_tts.Communicate(
-            text=turn["text"],
-            voice=voice,
-            rate="-3%",
+def generate_script_with_retry(
+    client: genai.Client, prompt: str, max_retries_per_model: int = 3
+) -> dict:
+  last_err = None
+  for model_name in MODELS_TO_TRY:
+    for attempt in range(1, max_retries_per_model + 1):
+      try:
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=1.0,
+            ),
         )
-        await communicate.save(part_file)
-        segment = AudioSegment.from_mp3(part_file)
-        combined += segment + pause
-        os.remove(part_file)
+        return json.loads(resp.text)
+      except errors.APIError as e:
+        last_err = e
+        if (
+            e.code in (429, 500, 502, 503, 504)
+            and attempt < max_retries_per_model
+        ):
+          wait_sec = 5 * attempt
+          print(
+              f"[{model_name}] {e.code} error. "
+              f"Retrying in {wait_sec}s ({attempt}/{max_retries_per_model})..."
+          )
+          time.sleep(wait_sec)
+          continue
+        break
+  raise RuntimeError(f"Failed to generate script: {last_err}")
 
-    combined.export(out_path, format="mp3")
+
+async def _synth_to_segment(
+    text: str, voice: str, tmp_path: Path, name: str, rate: str = "-3%"
+) -> AudioSegment:
+  part_file = tmp_path / f"{name}.mp3"
+  communicate = edge_tts.Communicate(
+      text=text,
+      voice=voice,
+      rate=rate,
+  )
+  await communicate.save(str(part_file))
+  return AudioSegment.from_mp3(str(part_file))
+
+
+async def build_audio(data: dict, out_path: Path) -> None:
+  pause_between = AudioSegment.silent(duration=PAUSE_BETWEEN_MS)
+  pause_thinking = AudioSegment.silent(duration=PAUSE_THINKING_MS)
+
+  with tempfile.TemporaryDirectory() as tmp_dir:
+    tmp_path = Path(tmp_dir)
+    q_seg = await _synth_to_segment(
+        data["question"], VOICE_QUESTION, tmp_path, "question", rate="+0%"
+    )
+    prompt_seg = await _synth_to_segment(
+        "Now, think and answer.", VOICE_QUESTION, tmp_path, "prompt", rate="+0%"
+    )
+    a_seg = await _synth_to_segment(
+        data["answer"], VOICE_ANSWER, tmp_path, "answer", rate="-3%"
+    )
+
+    combined = (
+        AudioSegment.silent(duration=500)
+        + q_seg
+        + pause_between
+        + prompt_seg
+        + pause_thinking
+        + a_seg
+        + AudioSegment.silent(duration=1200)
+    )
+
+  out_path.parent.mkdir(parents=True, exist_ok=True)
+  combined.export(str(out_path), format="mp3")
 
 
 def main() -> None:
-    prompt = build_prompt()
-    data = generate_script_with_retry(prompt)
+  out_dir = Path(".")
+  client = get_client()
+  prompt = build_prompt()
+  data = generate_script_with_retry(client, prompt)
 
-    asyncio.run(build_audio(data["turns"], "lesson.mp3"))
+  mp3_path = out_dir / "lesson.mp3"
+  md_path = out_dir / "study_guide.md"
 
-    with open("study_guide.md", "w", encoding="utf-8") as f:
-        f.write(f"# {data.get('topic', 'English Conversation')}\n\n")
-        f.write("## 영어 대본\n")
-        for t in data["turns"]:
-            f.write(f"- **{t['speaker']}:** {t['text']}\n")
-        f.write("\n## 한국어 번역\n")
-        f.write(f"{data.get('korean_translation', '')}\n\n")
-        f.write("## 핵심 단어 및 표현\n")
-        for v in data.get("vocabulary", []):
-            f.write(
-                f"- **{v['expression']}**: {v['meaning_ko']} "
-                f"(*예문: {v['example_en']}*)\n"
-            )
+  asyncio.run(build_audio(data, mp3_path))
+
+  with open(md_path, "w", encoding="utf-8") as f:
+    f.write(f"# {data.get('topic', 'OPIc AL Practice')}\n\n")
+    f.write("## 질문 (Question)\n")
+    f.write(f"- **EN:** {data.get('question', '')}\n")
+    f.write(f"- **KO:** {data.get('question_ko', '')}\n\n")
+    f.write("## 모범 답변 (AL Model Answer)\n")
+    f.write(f"{data.get('answer', '')}\n\n")
+    f.write("## 한국어 번역\n")
+    f.write(f"{data.get('answer_ko', '')}\n\n")
+    f.write("## 핵심 표현 및 AL 활용\n")
+    for item in data.get("key_expressions", []):
+      f.write(
+          f"- **{item['expression']}**: {item['meaning_ko']} "
+          f"(*예문: {item['example_en']}*)\n"
+      )
 
 
 if __name__ == "__main__":
-    main()
+  main()
